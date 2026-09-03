@@ -14,3 +14,8 @@ A personal knowledge hub, kept as plain files.
 Each directory explains itself in its own `README.md`. The conventions — how
 entries are shaped, named and linked — are in [[AGENTS.md]], written for the
 agents that work here and just as useful to people.
+
+An agent working here may also keep a memory of you — how you decide, rather
+than what the files hold. It lives in `.graph/`, is switched on with `graph
+enable mcp` and off with `graph disable mcp`, and [[AGENTS.md]] sets out how
+it is written and what it is for.
