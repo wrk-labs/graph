@@ -21,10 +21,10 @@ cask "graph" do
   # The app is built by CI, not yet signed with a Developer ID. Clearing the
   # quarantine flag lets it open like a locally built one would; drop this
   # once releases are notarized.
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-cr", "#{appdir}/Graph.app"],
-                   sudo: false
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args:           ["-cr", "{{appdir}}/Graph.app"],
+        writable_paths: ["{{appdir}}/Graph.app"]
   end
 
   zap trash: "~/Library/Application Support/graph"
