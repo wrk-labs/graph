@@ -1184,6 +1184,11 @@ main(int argc, char *argv[])
 
 	(void)argc; (void)argv;
 	@autoreleasepool {
+		/* A held key repeats, as the editor's vim keys and the shell
+		 * tab expect, instead of opening the accent menu. Registered,
+		 * so a choice the user made system-wide still wins. */
+		[[NSUserDefaults standardUserDefaults] registerDefaults:
+		    @{ @"ApplePressAndHoldEnabled": @NO }];
 		[NSApplication sharedApplication];
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 		app = [App new];
