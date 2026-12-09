@@ -40,7 +40,7 @@ jobs:
     name: build .deb (${{ matrix.arch }})
     needs: test
     runs-on: ${{ matrix.runner }}
-    container: debian:bullseye-slim   # oldest still-supported glibc → runs on
+    container: debian:bullseye-slim   # old glibc → runs on
                                       # bullseye/bookworm/trixie/Ubuntu 22.04+
     strategy:
       fail-fast: false
@@ -54,8 +54,11 @@ jobs:
       - name: install build deps
         # graph itself links against libc only; GTK and WebKitGTK are for
         # graph-shell, the display window. The rest is packaging plus git
-        # for actions/checkout inside the container.
+        # for actions/checkout inside the container. bullseye is past EOL;
+        # its packages now live only on archive.debian.org.
         run: |
+          sed -i 's/deb\.debian\.org/archive.debian.org/; s/security\.debian\.org/archive.debian.org/' \
+            /etc/apt/sources.list
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential dpkg-dev fakeroot ca-certificates git \

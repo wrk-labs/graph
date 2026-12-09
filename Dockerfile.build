@@ -6,13 +6,15 @@
 # Version is read from the VERSION file at the repo root.
 
 FROM debian:bullseye-slim
-# build against oldest still-supported glibc so the resulting .deb runs on
-# bullseye, bookworm, trixie, and ubuntu 22.04+. switch to bookworm when
-# bullseye hits EOL (~aug 2026).
+# build against an old glibc so the resulting .deb runs on bullseye,
+# bookworm, trixie, and ubuntu 22.04+. bullseye is past EOL and its
+# packages now live only on archive.debian.org.
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN sed -i 's/deb\.debian\.org/archive.debian.org/; s/security\.debian\.org/archive.debian.org/' \
+        /etc/apt/sources.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         dpkg-dev \
         fakeroot \
