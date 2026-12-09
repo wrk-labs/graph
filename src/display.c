@@ -2,7 +2,8 @@
 /* graph display — serve a local, read-only view of a repository
  *
  * Experimental. The repository stays the source of truth: this walks the tree
- * on every request and keeps nothing between requests. */
+ * on every request. Between requests it keeps only what it can tell has not
+ * changed — each note's links, and what each git work tree ignores. */
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -31,6 +32,14 @@
 #include "ui.h"
 
 #define MAX_BODY  (1 << 20)
+
+#ifdef __APPLE__
+#define MTIM(st) ((st).st_mtimespec)
+#define CTIM(st) ((st).st_ctimespec)
+#else
+#define MTIM(st) ((st).st_mtim)
+#define CTIM(st) ((st).st_ctim)
+#endif
 
 enum { T_DIR, T_NOTE, T_FILE, T_MISSING };
 
@@ -230,11 +239,340 @@ ignored_name(const char *rel, const char *name)
 	return 0;
 }
 
-/* Walk the tree, adding a node per directory and file. Dotfiles are skipped:
- * .graph is Graph's own business, and the rest is editor and OS litter. An
- * ignored directory is added and left shut. */
+/* ---- path maps ----
+ *
+ * The caches below are looked up by repository-relative path. An open
+ * addressed table of borrowed keys, probed like the node table and never
+ * more than half full. */
+
+struct smap {
+	const char **key;
+	int *val;
+	int n, cap;
+};
+
+static int
+smap_get(const struct smap *m, const char *k)
+{
+	unsigned s;
+
+	if (!m->cap)
+		return -1;
+	for (s = hash_path(k) % (unsigned)m->cap; m->key[s];
+	    s = (s + 1) % (unsigned)m->cap)
+		if (!strcmp(m->key[s], k))
+			return m->val[s];
+	return -1;
+}
+
+/* A key already there keeps its value. */
 static void
-scan(const char *abs, const char *rel)
+smap_put(struct smap *m, const char *k, int v)
+{
+	const char **okey = m->key;
+	int *oval = m->val, ocap = m->cap, i;
+	unsigned s;
+
+	if (2 * (m->n + 1) > m->cap) {
+		m->cap = m->cap ? m->cap * 2 : 1024;
+		m->key = xrealloc(NULL, (size_t)m->cap * sizeof(*m->key));
+		m->val = xrealloc(NULL, (size_t)m->cap * sizeof(*m->val));
+		memset(m->key, 0, (size_t)m->cap * sizeof(*m->key));
+		m->n = 0;
+		for (i = 0; i < ocap; i++)
+			if (okey[i])
+				smap_put(m, okey[i], oval[i]);
+		free(okey);
+		free(oval);
+	}
+	for (s = hash_path(k) % (unsigned)m->cap; m->key[s];
+	    s = (s + 1) % (unsigned)m->cap)
+		if (!strcmp(m->key[s], k))
+			return;
+	m->key[s] = k;
+	m->val[s] = v;
+	m->n++;
+}
+
+static void
+smap_clear(struct smap *m)
+{
+	if (m->cap)
+		memset(m->key, 0, (size_t)m->cap * sizeof(*m->key));
+	m->n = 0;
+}
+
+static unsigned build_gen;	/* bumped by every build; marks cache use */
+
+static long long
+nsec(struct timespec t)
+{
+	return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+/* ---- git ignores ----
+ *
+ * A git work tree in the repository already says what in it is generated
+ * rather than written — caches, builds, environments, dependencies — and the
+ * scan takes its word: a path git ignores is treated as .graphignore treats
+ * its own, shown but never entered or read. Untracked paths only; a tracked
+ * file is wanted whatever the patterns say.
+ *
+ * Asking git costs a process per work tree, too much for every request, so
+ * the answer is kept. Each pass over a work tree sums a fingerprint of the
+ * directories it enters and their .gitignore files; a directory's mtime
+ * moves whenever an entry is added, removed or renamed in it. When the sum
+ * differs from the one kept, git is asked again and the work tree walked
+ * again on the new answer, so no request is served on a stale one. A
+ * changed global excludes file is not watched; it is seen at the next
+ * change to the tree. Without git, or where git declines a work tree,
+ * nothing is ignored on its behalf. */
+
+struct worktree {
+	char path[512];		/* repository-relative; "" is the root */
+	char *buf;		/* ignored paths, repository-relative, each
+				 * ending in NUL */
+	size_t len;
+	unsigned long long sig;	/* fingerprint the answer belongs to */
+	unsigned long long cur;	/* fingerprint of the pass under way */
+	unsigned gen;
+};
+
+static struct worktree *trees;
+static int ntrees;
+static struct smap gitignored;	/* ignored paths of the trees entered */
+
+/* Run git in the work tree at abs and return what it printed, or NULL when
+ * it could not run or failed. The environment that could point it at
+ * another repository is cleared, and fsmonitor is off: a hook named in a
+ * work tree's config must not run because the tree was looked at. */
+static char *
+git_ignored(const char *abs, size_t *len)
+{
+	char *buf = NULL;
+	size_t cap = 0, n = 0;
+	ssize_t r;
+	pid_t pid;
+	int p[2], st, nul;
+
+	if (pipe(p) < 0)
+		return NULL;
+	if ((pid = fork()) < 0) {
+		close(p[0]);
+		close(p[1]);
+		return NULL;
+	}
+	if (pid == 0) {
+		if ((nul = open("/dev/null", O_RDWR)) >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 2);
+		}
+		dup2(p[1], 1);
+		close(p[0]);
+		close(p[1]);
+		unsetenv("GIT_DIR");
+		unsetenv("GIT_WORK_TREE");
+		unsetenv("GIT_INDEX_FILE");
+		unsetenv("GIT_COMMON_DIR");
+		setenv("GIT_OPTIONAL_LOCKS", "0", 1);
+		execlp("git", "git", "-c", "core.fsmonitor=false", "-C", abs,
+		    "ls-files", "-z", "--others", "--ignored",
+		    "--exclude-standard", "--directory", (char *)NULL);
+		_exit(127);
+	}
+	close(p[1]);
+	for (;;) {
+		if (n == cap) {
+			cap = cap ? cap * 2 : 4096;
+			buf = xrealloc(buf, cap);
+		}
+		if ((r = read(p[0], buf + n, cap - n)) < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			break;
+		n += (size_t)r;
+	}
+	close(p[0]);
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+		;
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		free(buf);
+		return NULL;
+	}
+	*len = n;
+	return buf;
+}
+
+/* Ask git again for tree t, keeping its answer as repository paths. */
+static void
+tree_fetch(int t, const char *abs)
+{
+	char *out, *p, *e;
+	size_t len, n, pl = strlen(trees[t].path);
+	FILE *m;
+
+	free(trees[t].buf);
+	trees[t].buf = NULL;
+	trees[t].len = 0;
+	if (!(out = git_ignored(abs, &len)))
+		return;
+	if (!(m = open_memstream(&trees[t].buf, &trees[t].len))) {
+		free(out);
+		return;
+	}
+	for (p = out; p < out + len; p = e + 1) {
+		if (!(e = memchr(p, '\0', (size_t)(out + len - p))))
+			break;
+		n = (size_t)(e - p);
+		while (n && p[n - 1] == '/')	/* a directory */
+			n--;
+		if (!n)
+			continue;
+		if (pl) {
+			fputs(trees[t].path, m);
+			fputc('/', m);
+		}
+		fwrite(p, 1, n, m);
+		fputc('\0', m);
+	}
+	fclose(m);
+	free(out);
+}
+
+static void
+tree_mark(int t)
+{
+	char *p;
+
+	if (!trees[t].buf)
+		return;
+	for (p = trees[t].buf; p < trees[t].buf + trees[t].len; p += strlen(p) + 1)
+		smap_put(&gitignored, p, 1);
+}
+
+/* Fold one file's identity into tree t's fingerprint. Addition, so the
+ * order readdir hands entries over in does not matter. */
+static void
+tree_sum(int t, const char *rel, unsigned salt, const struct stat *st)
+{
+	unsigned long long h = hash_path(rel) ^ ((unsigned long long)salt << 32);
+
+	h ^= (unsigned long long)nsec(MTIM(*st));
+	h *= 0x9e3779b97f4a7c15ULL;
+	h ^= (unsigned long long)st->st_size + (h >> 29);
+	h *= 0xbf58476d1ce4e5b9ULL;
+	trees[t].cur += h ^ (h >> 32);
+}
+
+/* The work tree rooted at abs, from the cache or asked for now. *fresh says
+ * git was asked in this call. */
+static int
+tree_enter(const char *abs, const char *rel, int *fresh)
+{
+	int t;
+
+	for (t = 0; t < ntrees; t++)
+		if (!strcmp(trees[t].path, rel))
+			break;
+	*fresh = t == ntrees;
+	if (*fresh) {
+		trees = xrealloc(trees, (size_t)(ntrees + 1) * sizeof(*trees));
+		memset(&trees[t], 0, sizeof(trees[t]));
+		snprintf(trees[t].path, sizeof(trees[t].path), "%s", rel);
+		ntrees++;
+		tree_fetch(t, abs);
+	}
+	trees[t].gen = build_gen;
+	tree_mark(t);
+	return t;
+}
+
+/* Start a pass over tree t: what lives in .git and decides ignores is part
+ * of the fingerprint too. */
+static void
+tree_begin(int t, const char *abs)
+{
+	char path[PATH_MAX];
+	struct stat st;
+
+	trees[t].cur = 0;
+	if (join_path(path, sizeof(path), abs, ".git/info/exclude") == 0 &&
+	    stat(path, &st) == 0)
+		tree_sum(t, trees[t].path, 1, &st);
+}
+
+/* Forget work trees the last build did not enter. */
+static void
+trees_sweep(void)
+{
+	int i, j;
+
+	for (i = j = 0; i < ntrees; i++) {
+		if (trees[i].gen == build_gen)
+			trees[j++] = trees[i];
+		else
+			free(trees[i].buf);
+	}
+	ntrees = j;
+}
+
+static int
+ignored(const char *rel, const char *name)
+{
+	return ignored_name(rel, name) || smap_get(&gitignored, rel) >= 0;
+}
+
+/* Undo the nodes added since mark, so a subtree can be walked again. */
+static void
+drop_nodes(int mark)
+{
+	int i;
+
+	nnodes = mark;
+	memset(hash, -1, (size_t)hash_cap * sizeof(*hash));
+	for (i = 0; i < nnodes; i++)
+		hash_insert(i);
+}
+
+static void walk(const char *abs, const char *rel, int t);
+
+/* Enter a directory. One holding .git starts a work tree of its own: its
+ * first pass runs on the ignores kept, and if the pass finds the tree has
+ * moved since they were fetched, they are fetched again and the tree walked
+ * again. t is the work tree the directory belongs to, -1 for none. */
+static void
+scan(const char *abs, const char *rel, int t)
+{
+	char git[PATH_MAX];
+	struct stat st;
+	int mark, fresh, i;
+
+	if (join_path(git, sizeof(git), abs, ".git") < 0 || lstat(git, &st) < 0) {
+		walk(abs, rel, t);
+		return;
+	}
+	t = tree_enter(abs, rel, &fresh);
+	mark = nnodes;
+	tree_begin(t, abs);
+	walk(abs, rel, t);
+	if (!fresh && trees[t].cur != trees[t].sig) {
+		tree_fetch(t, abs);
+		smap_clear(&gitignored);
+		for (i = 0; i < ntrees; i++)
+			if (trees[i].gen == build_gen)
+				tree_mark(i);
+		drop_nodes(mark);
+		tree_begin(t, abs);
+		walk(abs, rel, t);
+	}
+	trees[t].sig = trees[t].cur;
+}
+
+/* List a directory, adding a node per directory and file. Dotfiles are
+ * skipped: .graph is Graph's own business, and the rest is editor and OS
+ * litter. An ignored directory is added and left shut. */
+static void
+walk(const char *abs, const char *rel, int t)
 {
 	DIR *d;
 	struct dirent *e;
@@ -242,6 +580,13 @@ scan(const char *abs, const char *rel)
 	char child_abs[PATH_MAX], child_rel[512];
 	int n;
 
+	if (t >= 0) {
+		if (stat(abs, &st) == 0)
+			tree_sum(t, rel, 2, &st);
+		if (join_path(child_abs, sizeof(child_abs), abs, ".gitignore") == 0 &&
+		    lstat(child_abs, &st) == 0)
+			tree_sum(t, rel, 3, &st);
+	}
 	if (!(d = opendir(abs)))
 		return;
 	while ((e = readdir(d))) {
@@ -275,14 +620,14 @@ scan(const char *abs, const char *rel)
 		if (S_ISDIR(st.st_mode)) {
 			int ni = add_node(child_rel, e->d_name, T_DIR);
 
-			if (ignored_name(child_rel, e->d_name))
+			if (ignored(child_rel, e->d_name))
 				nodes[ni].lazy = 1;
 			else
-				scan(child_abs, child_rel);
+				scan(child_abs, child_rel, t);
 		} else if (S_ISREG(st.st_mode)) {
 			int ni = add_node(child_rel, e->d_name,
 			    has_suffix(e->d_name, ".md") ? T_NOTE : T_FILE);
-			nodes[ni].noscan = ignored_name(child_rel, e->d_name);
+			nodes[ni].noscan = ignored(child_rel, e->d_name);
 			nodes[ni].size = (long)st.st_size;
 			nodes[ni].mtime = (long)st.st_mtime;
 		}
@@ -349,26 +694,48 @@ slurp(const char *abs, size_t *len)
 	return buf;
 }
 
-/* Pull [[targets]] out of a note. An alias after `|` is display sugar; the
- * part before it is the path. */
-static void
-extract_links(int from)
+/* ---- links ----
+ *
+ * Reading every note on every request is what made a large repository slow,
+ * and between two requests almost none of them change. What a note links to
+ * is kept with the identity of the file it was read from — device, inode,
+ * size, modification and change times to the nanosecond — and the note is
+ * read again when any of those moves; the change time catches a write that
+ * put the old mtime back. Only the targets are kept: they are resolved
+ * against the tree of each build, as before. */
+
+struct links {
+	char path[512];
+	dev_t dev;
+	ino_t ino;
+	off_t size;
+	long long mt, ct;
+	char *raw;		/* targets, each ending in NUL */
+	size_t len;
+	unsigned gen;
+};
+
+static struct links **lcache;
+static int nlcache;
+static struct smap lmap;	/* path -> index in lcache */
+
+static int
+links_current(const struct links *c, const struct stat *st)
 {
-	char abs[PATH_MAX], dir[512], target[256];
-	char *src, *p, *q, *bar;
-	size_t len, n;
-	int to, fenced = 0, ticks = 0;
+	return c->dev == st->st_dev && c->ino == st->st_ino &&
+	    c->size == st->st_size && c->mt == nsec(MTIM(*st)) &&
+	    c->ct == nsec(CTIM(*st));
+}
 
-	if (join_path(abs, sizeof(abs), repo_root, nodes[from].path) < 0)
-		return;
-	if (!(src = slurp(abs, &len)))
-		return;
-
-	snprintf(dir, sizeof(dir), "%s", nodes[from].path);
-	if ((p = strrchr(dir, '/')))
-		*p = '\0';
-	else
-		dir[0] = '\0';
+/* Pull [[targets]] out of a note's text, each written to out ending in NUL.
+ * An alias after `|` is display sugar; the part before it is the path. */
+static void
+parse_links(char *src, FILE *out)
+{
+	char target[256];
+	char *p, *q, *bar;
+	size_t n;
+	int fenced = 0, ticks = 0;
 
 	/* Walk the text tracking code context, so a `[[link]]` shown as an
 	 * example — as the notes about this very syntax do — is not mistaken
@@ -402,6 +769,80 @@ extract_links(int from)
 		if (!*target)
 			continue;
 
+		fwrite(target, 1, strlen(target) + 1, out);
+		p = q + 1;
+	}
+}
+
+/* Read a note's targets into the cache: slot i when it held an older
+ * reading, a new entry when i < 0. NULL when the note cannot be read. */
+static struct links *
+read_links(const char *abs, const char *rel, const struct stat *st, int i)
+{
+	struct links *c;
+	char *src, *raw;
+	size_t len, rlen;
+	FILE *m;
+
+	if (!(src = slurp(abs, &len)))
+		return NULL;
+	if (!(m = open_memstream(&raw, &rlen))) {
+		free(src);
+		return NULL;
+	}
+	parse_links(src, m);
+	fclose(m);
+	free(src);
+
+	if (i >= 0) {
+		c = lcache[i];
+		free(c->raw);
+	} else {
+		c = xrealloc(NULL, sizeof(*c));
+		snprintf(c->path, sizeof(c->path), "%s", rel);
+		lcache = xrealloc(lcache, (size_t)(nlcache + 1) * sizeof(*lcache));
+		lcache[nlcache] = c;
+		smap_put(&lmap, c->path, nlcache++);
+	}
+	c->dev = st->st_dev;
+	c->ino = st->st_ino;
+	c->size = st->st_size;
+	c->mt = nsec(MTIM(*st));
+	c->ct = nsec(CTIM(*st));
+	c->raw = raw;
+	c->len = rlen;
+	return c;
+}
+
+static void
+extract_links(int from)
+{
+	char abs[PATH_MAX], dir[512];
+	struct stat st;
+	struct links *c;
+	const char *target;
+	char *p;
+	int i, to;
+
+	if (join_path(abs, sizeof(abs), repo_root, nodes[from].path) < 0)
+		return;
+	if (stat(abs, &st) < 0)
+		return;
+	if ((i = smap_get(&lmap, nodes[from].path)) >= 0 &&
+	    links_current(lcache[i], &st))
+		c = lcache[i];
+	else if (!(c = read_links(abs, nodes[from].path, &st, i)))
+		return;
+	c->gen = build_gen;
+
+	snprintf(dir, sizeof(dir), "%s", nodes[from].path);
+	if ((p = strrchr(dir, '/')))
+		*p = '\0';
+	else
+		dir[0] = '\0';
+
+	for (target = c->raw; target < c->raw + c->len;
+	    target += strlen(target) + 1) {
 		to = resolve(target, dir);
 		if (to < 0) {
 			/* Surface the gap rather than dropping the link. An
@@ -417,9 +858,29 @@ extract_links(int from)
 		edges[nedges].t = to;
 		snprintf(edges[nedges].raw, sizeof(edges[nedges].raw), "%s", target);
 		nedges++;
-		p = q + 1;
 	}
-	free(src);
+}
+
+/* Forget the links of notes the last build did not read. */
+static void
+links_sweep(void)
+{
+	int i, j;
+
+	for (i = j = 0; i < nlcache; i++) {
+		if (lcache[i]->gen == build_gen) {
+			lcache[j++] = lcache[i];
+		} else {
+			free(lcache[i]->raw);
+			free(lcache[i]);
+		}
+	}
+	if (j == nlcache)
+		return;
+	nlcache = j;
+	smap_clear(&lmap);
+	for (i = 0; i < nlcache; i++)
+		smap_put(&lmap, lcache[i]->path, i);
 }
 
 static void
@@ -427,16 +888,20 @@ build(void)
 {
 	int i, n;
 
+	build_gen++;
 	nnodes = nedges = 0;
 	if (hash)
 		memset(hash, -1, (size_t)hash_cap * sizeof(*hash));
+	smap_clear(&gitignored);
 	load_ignores();
 	add_node("", "", T_DIR);
-	scan(repo_root, "");
+	scan(repo_root, "", -1);
+	trees_sweep();
 	n = nnodes;			/* missing nodes get appended below */
 	for (i = 0; i < n; i++)
 		if (nodes[i].type == T_NOTE && !nodes[i].noscan)
 			extract_links(i);
+	links_sweep();
 }
 
 /* ---- http ---- */
@@ -1252,8 +1717,22 @@ handle(int fd)
 		}
 	}
 
-	/* Every request rescans: the filesystem is the source of truth, and at
-	 * this scale a walk is cheaper than any cache would be to keep honest. */
+	/* The page itself reads nothing from the repository. */
+	if (method == M_GET && !strcmp(path, "/")) {
+		/* Embedded as unsigned bytes; it is text all the same. */
+		const char *html = (const char *)ui_html;
+		size_t n = strlen(html);
+
+		send_head_x(f, "200 OK", "text/html; charset=utf-8",
+		    n, PAGE_HEADERS);
+		fwrite(html, 1, n, f);
+		fclose(f);
+		return;
+	}
+
+	/* Every request rescans: the filesystem is the source of truth. What
+	 * makes that affordable is above — git's ignores and the link cache,
+	 * both kept only while the files they came from are unchanged. */
 	build();
 
 	if (method == M_POST) {
@@ -1285,15 +1764,7 @@ handle(int fd)
 		return;
 	}
 
-	if (!strcmp(path, "/")) {
-		/* Embedded as unsigned bytes; it is text all the same. */
-		const char *html = (const char *)ui_html;
-		size_t n = strlen(html);
-
-		send_head_x(f, "200 OK", "text/html; charset=utf-8",
-		    n, PAGE_HEADERS);
-		fwrite(html, 1, n, f);
-	} else if (!strcmp(path, "/api/graph")) {
+	if (!strcmp(path, "/api/graph")) {
 		send_graph(f);
 	} else if (!strcmp(path, "/api/search")) {
 		if (query && !strncmp(query, "q=", 2)) {
